@@ -23,10 +23,7 @@ MODELS_DIR = BASE_DIR / "models"
 MODEL_ARTIFACT_PATH = MODELS_DIR / "random_forest.joblib"
 CONFUSION_PATH = METRICS_DIR / "confusion_matrix.csv"
 FEATURE_IMPORTANCE_PATH = METRICS_DIR / "feature_importance.csv"
-
-
-def _is_synthetic_dataset_path(path: Path | None) -> bool:
-    return path is not None and path.name == "synthetic_intrusion_detection.csv"
+DEFAULT_DATASET_PATH = DATA_DIR / "processed" / "intrusion_detection.csv"
 
 
 def _find_first_existing_file(candidates: list[Path]) -> Path | None:
@@ -36,30 +33,86 @@ def _find_first_existing_file(candidates: list[Path]) -> Path | None:
     return None
 
 
-def load_optional_dataset() -> tuple[pd.DataFrame | None, bool, Path | None]:
-    """Load a real dataset when available, otherwise fallback to synthetic demo data."""
-    real_candidates = [
-        DATA_DIR / "processed" / "intrusion_dataset.csv",
-        DATA_DIR / "processed" / "dataset.csv",
-        DATA_DIR / "raw" / "intrusion_dataset.csv",
-        DATA_DIR / "raw" / "dataset.csv",
-    ]
-    synthetic_candidates = [
-        DATA_DIR / "processed" / "synthetic_intrusion_detection.csv",
-    ]
-
-    dataset_path = _find_first_existing_file(real_candidates)
-    if dataset_path is None:
-        dataset_path = _find_first_existing_file(synthetic_candidates)
-
-    if dataset_path is None:
-        return None, False, None
-
+def _read_dataset_from_path(dataset_path: Path) -> pd.DataFrame | None:
     try:
-        dataset = pd.read_csv(dataset_path)
-        return dataset, _is_synthetic_dataset_path(dataset_path), dataset_path
+        if dataset_path.suffix.lower() == ".csv":
+            return pd.read_csv(dataset_path)
+        if dataset_path.suffix.lower() in {".xlsx", ".xls"}:
+            return pd.read_excel(dataset_path)
+        return None
     except Exception:
-        return None, False, None
+        return None
+
+
+def _read_dataset_from_upload(uploaded_file) -> pd.DataFrame | None:
+    try:
+        suffix = Path(uploaded_file.name).suffix.lower()
+        if suffix == ".csv":
+            return pd.read_csv(uploaded_file)
+        if suffix in {".xlsx", ".xls"}:
+            return pd.read_excel(uploaded_file)
+        return None
+    except Exception:
+        return None
+
+
+def load_active_dataset() -> tuple[pd.DataFrame | None, str, str | None]:
+    """
+    Load the active dataset for the app:
+    - Default project dataset when no upload is provided.
+    - Uploaded dataset when the user provides one.
+    """
+    st.sidebar.markdown("### Dataset Input")
+    uploaded_file = st.sidebar.file_uploader(
+        "Upload your dataset (CSV or Excel)",
+        type=["csv", "xlsx", "xls"],
+        key="dataset_uploader",
+    )
+
+    if uploaded_file is not None:
+        upload_signature = f"{uploaded_file.name}:{uploaded_file.size}"
+        if st.session_state.get("active_dataset_signature") != upload_signature:
+            uploaded_df = _read_dataset_from_upload(uploaded_file)
+            if uploaded_df is not None:
+                st.session_state["active_dataset_df"] = uploaded_df
+                st.session_state["active_dataset_signature"] = upload_signature
+                st.session_state["active_dataset_source"] = "uploaded"
+                st.session_state["active_dataset_name"] = uploaded_file.name
+            else:
+                st.sidebar.error("Unable to read uploaded file. Please upload a valid CSV or Excel file.")
+        if "active_dataset_df" in st.session_state and st.session_state.get("active_dataset_source") == "uploaded":
+            st.sidebar.success("Custom dataset uploaded successfully.")
+            st.sidebar.caption(f"File: `{st.session_state.get('active_dataset_name', 'uploaded_file')}`")
+            return (
+                st.session_state["active_dataset_df"],
+                f"Source: Uploaded dataset - {st.session_state.get('active_dataset_name', 'uploaded_file')}",
+                st.session_state.get("active_dataset_name"),
+            )
+
+    if "active_dataset_df" not in st.session_state or st.session_state.get("active_dataset_source") != "default":
+        default_candidates = [
+            DEFAULT_DATASET_PATH,
+            DATA_DIR / "processed" / "intrusion_dataset.csv",
+            DATA_DIR / "processed" / "dataset.csv",
+            DATA_DIR / "raw" / "intrusion_dataset.csv",
+            DATA_DIR / "raw" / "dataset.csv",
+        ]
+        default_path = _find_first_existing_file(default_candidates)
+        if default_path is None:
+            return None, "Source: Dataset not found", None
+        default_df = _read_dataset_from_path(default_path)
+        if default_df is None:
+            return None, "Source: Dataset not found", None
+        st.session_state["active_dataset_df"] = default_df
+        st.session_state["active_dataset_source"] = "default"
+        st.session_state["active_dataset_name"] = default_path.name
+        st.session_state["active_dataset_signature"] = f"default:{default_path}"
+
+    return (
+        st.session_state["active_dataset_df"],
+        "Source: Default project dataset",
+        st.session_state.get("active_dataset_name"),
+    )
 
 
 def load_optional_metrics() -> dict:
@@ -170,9 +223,7 @@ It is designed to showcase project structure, analytical workflow, and model eva
     )
 
 
-def render_dataset_overview(
-    dataset: pd.DataFrame | None, is_synthetic_data: bool, dataset_path: Path | None
-) -> None:
+def render_dataset_overview(dataset: pd.DataFrame | None, source_label: str) -> None:
     st.title("Dataset Overview")
 
     if dataset is None:
@@ -191,13 +242,7 @@ Once available, this section will automatically display shape, preview, and colu
         return
 
     st.success("Dataset loaded successfully.")
-    if dataset_path is not None:
-        st.caption(f"Source: `{dataset_path.relative_to(BASE_DIR)}`")
-
-    if is_synthetic_data:
-        st.warning(
-            "Synthetic demo data is currently loaded. This dataset is fictitious and for portfolio UI demonstration only."
-        )
+    st.caption(source_label)
 
     rows, cols = dataset.shape
 
@@ -236,12 +281,11 @@ Once available, this section will automatically display shape, preview, and colu
     st.dataframe(summary_df, use_container_width=True)
 
 
-def render_eda_section(dataset: pd.DataFrame | None, is_synthetic_data: bool) -> None:
+def render_eda_section(dataset: pd.DataFrame | None, source_label: str) -> None:
     st.title("EDA Visualizations")
 
     st.markdown("Use this section to present key exploratory findings for intrusion behavior patterns.")
-    if is_synthetic_data:
-        st.info("Synthetic demo data is being visualized. Interpretations are illustrative only.")
+    st.caption(source_label)
 
     available_images = []
     if FIGURES_DIR.exists():
@@ -325,10 +369,6 @@ Recommended visuals:
 
 def render_model_performance(metrics: dict) -> None:
     st.title("Model Performance")
-    st.warning(
-        "SYNTHETIC DEMO RESULTS: Any metrics shown here come from a model trained on synthetic data, "
-        "not from validated real-world intrusion detection experiments."
-    )
 
     if not metrics:
         st.warning("No saved metrics found.")
@@ -384,9 +424,6 @@ Example JSON format:
 
 def render_prediction_demo(dataset: pd.DataFrame | None) -> None:
     st.title("Prediction / Demo")
-    st.warning(
-        "Prediction output in this section is for SYNTHETIC DEMO purposes only and is not a validated production IDS."
-    )
 
     st.markdown("Enter sample values to simulate an inference request.")
     with st.form("prediction_form"):
@@ -517,18 +554,21 @@ def main() -> None:
         ],
     )
 
-    dataset, is_synthetic_data, dataset_path = load_optional_dataset()
+    dataset, source_label, source_filename = load_active_dataset()
     metrics = load_optional_metrics()
 
     st.sidebar.markdown("---")
     st.sidebar.caption("AI Intrusion Detection System Portfolio App")
+    st.sidebar.caption(source_label)
+    if source_filename:
+        st.sidebar.caption(f"Active file: `{source_filename}`")
 
     if page == "Project Overview":
         render_project_overview()
     elif page == "Dataset Overview":
-        render_dataset_overview(dataset, is_synthetic_data, dataset_path)
+        render_dataset_overview(dataset, source_label)
     elif page == "EDA Visualizations":
-        render_eda_section(dataset, is_synthetic_data)
+        render_eda_section(dataset, source_label)
     elif page == "Model Performance":
         render_model_performance(metrics)
     elif page == "Prediction / Demo":
